@@ -1,0 +1,7 @@
+# IDE
+.idea
+.vscode/
+*.swp
+
+# Dependencies
+node_modules/

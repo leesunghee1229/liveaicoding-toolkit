@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "works-ticket": {
+      "type": "http",
+      "url": "https://liveaicoding.com/mcp?x-user-hp=01012345678&x-user-key=sk-wt-***"
+    }
+  }
+}
