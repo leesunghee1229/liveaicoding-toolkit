@@ -441,3 +441,90 @@ func TestStreamLoggerCopilotReasoningWithTextDoesNotBreakToolDetection(t *testin
 		t.Fatalf("copilot with reasoning events: expected validation pass, got: %v", err)
 	}
 }
+
+// TestStreamLoggerLastTextContentSavedFromClaudeAssistant 는 Claude 스트림에서
+// 마지막으로 수신된 텍스트 블록이 LastTextContent()로 조회 가능한지 확인한다.
+// run 모드에서 AI가 complete_ticket 대신 텍스트로 마무리했을 때 복구에 사용되는 핵심 필드다.
+func TestStreamLoggerLastTextContentSavedFromClaudeAssistant(t *testing.T) {
+	logFile, err := os.CreateTemp(t.TempDir(), "claude-log-*.txt")
+	if err != nil {
+		t.Fatalf("failed to create temp log file: %v", err)
+	}
+	defer logFile.Close()
+
+	// Claude stream-json 포맷: assistant 이벤트 안에 text 블록이 포함된다
+	sl := NewStreamLogger("DEVDOC_TEMP_37", logFile, "claude", true)
+	stream := strings.Join([]string{
+		// 첫 번째 텍스트 블록 — 마지막에 덮어써져야 함
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"먼저 분석을 시작합니다."}]}}`,
+		// 두 번째 텍스트 블록 — 이것이 마지막 텍스트가 되어야 함
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"최종 보고서: findings JSON ..."}]}}`,
+		`{"type":"result","subtype":"success","cost_usd":0.01,"num_turns":2,"usage":{"input_tokens":100,"output_tokens":50}}`,
+	}, "\n")
+
+	sl.ProcessStream(strings.NewReader(stream))
+
+	// 마지막 텍스트 블록이 저장되어야 함
+	got := sl.LastTextContent()
+	if got != "최종 보고서: findings JSON ..." {
+		t.Fatalf("LastTextContent() = %q; want '최종 보고서: findings JSON ...'", got)
+	}
+}
+
+// TestStreamLoggerLastTextContentEmptyWhenNoTextBlock 은 텍스트 블록이 없었을 때
+// LastTextContent()가 빈 문자열을 반환하는지 확인한다.
+func TestStreamLoggerLastTextContentEmptyWhenNoTextBlock(t *testing.T) {
+	logFile, err := os.CreateTemp(t.TempDir(), "claude-log-*.txt")
+	if err != nil {
+		t.Fatalf("failed to create temp log file: %v", err)
+	}
+	defer logFile.Close()
+
+	// 텍스트 블록 없이 도구 호출만 포함
+	sl := NewStreamLogger("TICKET_1", logFile, "claude", true)
+	stream := strings.Join([]string{
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call_1","name":"complete_ticket","input":{"ticketKey":"TICKET_1","body":"완료"}}]}}`,
+		`{"type":"result","subtype":"success","cost_usd":0.01,"num_turns":1,"usage":{"input_tokens":50,"output_tokens":20}}`,
+	}, "\n")
+
+	sl.ProcessStream(strings.NewReader(stream))
+
+	if got := sl.LastTextContent(); got != "" {
+		t.Fatalf("LastTextContent() = %q; want empty string when no text block emitted", got)
+	}
+}
+
+// TestStreamLoggerValidateCompletionIncludesClaudeErrorOnMaxIterations 는
+// Claude result.subtype=error (예: max_iterations 초과) 시 ValidateCompletion 에러 메시지에
+// Claude 원본 오류 내용이 포함되는지 확인한다.
+// 이 정보 없이는 로그 요약만 보고 원인을 파악하기 매우 어렵다.
+func TestStreamLoggerValidateCompletionIncludesClaudeErrorOnMaxIterations(t *testing.T) {
+	logFile, err := os.CreateTemp(t.TempDir(), "claude-log-*.txt")
+	if err != nil {
+		t.Fatalf("failed to create temp log file: %v", err)
+	}
+	defer logFile.Close()
+
+	sl := NewStreamLogger("DEVDOC_TEMP_37", logFile, "claude", true)
+	// Claude max_turns 초과 시 result 이벤트: subtype=error, error="Maximum iterations reached"
+	stream := strings.Join([]string{
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"최종 보고서를 작성합니다."}]}}`,
+		`{"type":"result","subtype":"error","error":"Maximum iterations reached","cost_usd":0.5,"num_turns":27,"usage":{"input_tokens":109165,"output_tokens":24705}}`,
+	}, "\n")
+
+	sl.ProcessStream(strings.NewReader(stream))
+
+	// run 모드에서 complete_ticket 미호출이므로 검증 실패해야 함
+	validationErr := sl.ValidateCompletion(model.TicketModeRun)
+	if validationErr == nil {
+		t.Fatal("expected validation error for missing complete_ticket")
+	}
+
+	// Claude 원본 오류 메시지가 검증 에러에 포함되어야 한다
+	if !strings.Contains(validationErr.Error(), "Maximum iterations reached") {
+		t.Fatalf(
+			"expected validation error to contain Claude error message, got: %v",
+			validationErr,
+		)
+	}
+}

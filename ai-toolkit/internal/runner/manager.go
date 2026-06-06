@@ -441,21 +441,32 @@ func (pm *ProcessManager) RunTicket(ctx context.Context, ticket model.RunningTic
 		} else {
 			validationErr = streamLogger.ValidateCompletion(ticket.Mode)
 			if validationErr != nil {
-				streamLogger.MarkValidationError(validationErr.Error())
-				logging.Error(
-					"프로세스 후처리 검증 실패 (ticketKey='%s', mode='%s'): %v",
-					ticket.TicketKey,
-					ticket.Mode,
-					validationErr,
-				)
-				reportCtx, reportCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer reportCancel()
-				api.ReportRunEvent(reportCtx, pm.config, ticket.TicketKey, ticket.Mode, "error",
-					validationErr.Error())
-				if model.IsCommentResultMode(ticket.Mode) {
-					pm.cleanupFailedCommentOnlyTicket(ticket, validationErr)
+				// run 모드 한정: complete_ticket 미호출 시 즉시 에러를 보고하지 않고
+				// 최대 5회까지 천천히 재시도한다.
+				// AI가 마지막 텍스트로 남긴 내용을 complete_ticket body로 사용해서
+				// 루프 기능이 그냥 멈추는 상황을 방지한다.
+				if ticket.Mode == model.TicketModeRun {
+					validationErr = pm.retryCompleteTicket(ticket, streamLogger.LastTextContent(), validationErr)
 				}
-			} else {
+
+				if validationErr != nil {
+					streamLogger.MarkValidationError(validationErr.Error())
+					logging.Error(
+						"프로세스 후처리 검증 실패 (ticketKey='%s', mode='%s'): %v",
+						ticket.TicketKey,
+						ticket.Mode,
+						validationErr,
+					)
+					reportCtx, reportCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer reportCancel()
+					api.ReportRunEvent(reportCtx, pm.config, ticket.TicketKey, ticket.Mode, "error",
+						validationErr.Error())
+					if model.IsCommentResultMode(ticket.Mode) {
+						pm.cleanupFailedCommentOnlyTicket(ticket, validationErr)
+					}
+				}
+			}
+			if validationErr == nil {
 				streamLogger.MarkSuccessfulCompletion()
 				logging.Info("프로세스 완료: ticketKey='%s'", ticket.TicketKey)
 				if model.IsCommentResultMode(ticket.Mode) {
@@ -595,6 +606,97 @@ func stopTestTimer(timer *time.Timer) {
 		default:
 		}
 	}
+}
+
+// retryCompleteTicket 은 ValidateCompletion 실패 후 호출된다.
+//
+// AI가 complete_ticket 도구를 호출하지 않고 텍스트 응답으로 마무리했을 때,
+// 즉시 오류를 보고하는 대신 MCP complete_ticket 을 최대 5회 천천히 재시도한다.
+// 재시도 간격: 5s → 10s → 20s → 30s → 30s (총 최대 ~95초)
+//
+// lastText — AI가 마지막에 출력한 텍스트 블록. complete_ticket body로 사용한다.
+//
+//   빈 문자열이면 fallback 메시지를 사용한다.
+//
+// originalErr — ValidateCompletion이 반환한 원래 에러.
+// 5회 모두 실패하면 originalErr 를 그대로 반환하여 기존 오류 보고 경로로 진행한다.
+// 성공하면 nil 을 반환한다 (락 해제는 goroutine 끝에서 기존 코드가 수행).
+func (pm *ProcessManager) retryCompleteTicket(
+	ticket model.RunningTicket,
+	lastText string,
+	originalErr error,
+) error {
+	// complete_ticket body: AI 마지막 텍스트가 있으면 그대로, 없으면 자동 복구 안내 메시지
+	body := lastText
+	if body == "" {
+		body = "AI 프로세스 자동 완료 처리 (complete_ticket 미호출 복구)"
+	}
+
+	arguments := map[string]string{
+		"ticketKey": ticket.TicketKey,
+		"body":      body,
+	}
+
+	// 재시도 간격: 5s, 10s, 20s, 30s, 30s
+	// 처음 몇 초는 짧게 기다려 빠른 네트워크 오류 복구를 허용하고,
+	// 이후에는 MCP 서버 부하를 고려해 간격을 늘린다.
+	retryDelays := []time.Duration{
+		5 * time.Second,
+		10 * time.Second,
+		20 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+	}
+
+	logging.Info(
+		"[%s] complete_ticket 미호출 감지 — lazy retry 시작 (최대 %d회)",
+		ticket.TicketKey,
+		len(retryDelays),
+	)
+
+	for attempt, delay := range retryDelays {
+		// 재시도 간격 대기 (첫 시도도 최소 5초 후 — 서버 상태 안정화 기다림)
+		time.Sleep(delay)
+
+		logging.Info(
+			"[%s] complete_ticket 재시도 %d/%d ...",
+			ticket.TicketKey,
+			attempt+1,
+			len(retryDelays),
+		)
+
+		// MCP 서버와의 HTTP 요청에 충분한 타임아웃 부여 (15초)
+		callCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := pm.mcpClient.CallTool(callCtx, pm.config, "complete_ticket", arguments)
+		cancel()
+
+		if err == nil {
+			// 복구 성공 — nil 반환하여 정상 완료 경로로 진행
+			logging.Info(
+				"[%s] complete_ticket 자동 복구 성공 (시도 %d/%d)",
+				ticket.TicketKey,
+				attempt+1,
+				len(retryDelays),
+			)
+			return nil
+		}
+
+		logging.Info(
+			"[%s] complete_ticket 재시도 %d/%d 실패: %v",
+			ticket.TicketKey,
+			attempt+1,
+			len(retryDelays),
+			err,
+		)
+	}
+
+	// 5회 모두 실패 — 원래 검증 에러를 그대로 반환
+	logging.Error(
+		"[%s] complete_ticket 자동 복구 실패 (%d회 모두 실패) — 원래 오류 보고",
+		ticket.TicketKey,
+		len(retryDelays),
+	)
+	return originalErr
 }
 
 // completeTestTicket 은 모드별 테스트 완료 워크플로를 수행한다.
@@ -782,8 +884,8 @@ func (pm *ProcessManager) Shutdown(timeout time.Duration) {
 // buildPrompt 는 티켓에 맞는 AI 에이전트 프롬프트를 반환한다.
 //
 // 우선순위:
-//  1. pm.config.PromptTemplate 이 설정된 경우: {ticketKey} 플레이스홀더를 실제 값으로 치환
-//  2. 미설정(빈 문자열)인 경우: 기본 하드코딩 프롬프트 반환 (하위 호환)
+//  1. pm.config.PromptTemplate 이 설정된 경우: 사용자 지시를 치환한 뒤 RUN 완료 필수 지시를 덧붙인다.
+//  2. 미설정(빈 문자열)인 경우: 기본 하드코딩 작업 지시와 RUN 완료 필수 지시를 함께 반환한다.
 //
 // .ai-toolkit.json 예시:
 //
@@ -800,21 +902,33 @@ func (pm *ProcessManager) buildPrompt(ticket model.RunningTicket) string {
 	if pm.config.PromptTemplate != "" {
 		prompt := pm.config.PromptTemplate
 		prompt = strings.ReplaceAll(prompt, "{ticketKey}", ticket.TicketKey)
-		return prompt
+		return prompt + "\n\n" + buildRunCompletionInstruction(ticket.TicketKey)
 	}
 
 	// promptTemplate 미설정 → 기본 프롬프트 사용 (하위 호환)
-	return fmt.Sprintf(
+	defaultPrompt := fmt.Sprintf(
 		"%s 티켓을 확인하고 작업을 수행하세요.(티켓 댓글에 작업계획이 있다면 충분히 검토하고 진행하세요.)"+
 			"개발 완료 후 커밋하고, 커밋된 내용을 코드 리뷰하세요. "+
 			"중요 개발사항이 미완료되었다면 마무리 작업을 진행하고, "+
 			"최종 코드 리뷰 후 문제가 없으면 추가 커밋하세요.(code-reviewer 서브에이전트가 존재하면 이용하세요.)"+
-			"혹시 변경된 파일 중 커밋되지 않은 내용이 있는지 확인 후 빠짐없이 커밋하세요."+
-			"모든 작업 완료 후 반드시 complete_ticket 도구를 호출하여 "+
-			"완료 보고서(또는 코드 리뷰 보고서)를 작성하고 티켓을 done 상태로 변경하세요."+
-			"보고서 상단에는 어떤 모델과 추론 수준을 사용했는지 작성하세요."+
-			"텔레그램으로 완료 보고서를 전송해주세요.(전송을 한번 시도해보고 오류가 있다면 설정이 안되있을 수 있으니 보내지 마세요.)",
+			"혹시 변경된 파일 중 커밋되지 않은 내용이 있는지 확인 후 빠짐없이 커밋하세요.",
 		ticket.TicketKey,
+	)
+	return defaultPrompt + "\n\n" + buildRunCompletionInstruction(ticket.TicketKey)
+}
+
+// buildRunCompletionInstruction 은 RUN 모드에서 반드시 지켜야 하는 완료 절차를 생성한다.
+// 사용자 promptTemplate이 있더라도 이 지시는 덧붙여서 complete_ticket 누락으로 인한
+// in_progress 정체와 후처리 검증 실패를 방지한다.
+func buildRunCompletionInstruction(ticketKey string) string {
+	return fmt.Sprintf(
+		"RUN 완료 필수 절차:\n"+
+			"1. 모든 파일 수정, 테스트, 코드 리뷰, 커밋 확인이 끝난 마지막 단계에서만 MCP complete_ticket 도구를 정확히 1회 호출하세요.\n"+
+			"2. 일반 텍스트 응답이나 요약 작성은 티켓 완료로 인정되지 않습니다. %s 티켓은 complete_ticket 호출이 성공해야만 done 상태가 됩니다.\n"+
+			"3. complete_ticket body에는 완료 보고서 또는 코드 리뷰 보고서를 작성하고, 보고서 상단에는 어떤 모델과 추론 수준을 사용했는지 적으세요.\n"+
+			"4. complete_ticket 호출 전에 최종 응답만 작성하고 종료하지 마세요.\n"+
+			"5. 텔레그램으로 완료 보고서 전송을 한 번 시도하되, 설정 오류가 있으면 전송하지 마세요.",
+		ticketKey,
 	)
 }
 

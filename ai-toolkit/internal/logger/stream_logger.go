@@ -77,6 +77,9 @@ type StreamLogger struct {
 	// Copilot 전용: tool.execution_start에서 toolCallId→toolName 매핑을 저장하고
 	// tool.execution_complete에서 toolCallId로 toolName을 조회할 때 사용한다.
 	pendingCopilotTools map[string]string
+	// AI가 complete_ticket 대신 텍스트 응답으로 마무리할 때 복구에 사용할 마지막 텍스트 내용.
+	// handleTextBlock에서 갱신되며 LastTextContent()로 읽는다.
+	lastTextContent string
 }
 
 // NewStreamLogger 는 새로운 StreamLogger를 생성한다.
@@ -971,6 +974,7 @@ func (sl *StreamLogger) handleAssistantEvent(event map[string]interface{}) {
 
 // handleTextBlock 은 텍스트 응답 블록을 처리한다.
 // 긴 텍스트는 앞부분만 콘솔에 출력하여 로그 가독성을 유지한다.
+// 복구 메커니즘을 위해 마지막 텍스트 내용을 lastTextContent에 저장한다.
 func (sl *StreamLogger) handleTextBlock(block map[string]interface{}) {
 	text, _ := block["text"].(string)
 	if text == "" {
@@ -978,6 +982,10 @@ func (sl *StreamLogger) handleTextBlock(block map[string]interface{}) {
 	}
 
 	sl.stats.TextBlocks++
+	// 마지막 텍스트 응답을 보관해 둔다.
+	// run 모드에서 AI가 complete_ticket 대신 텍스트로 마무리했을 때
+	// manager.go의 lazy retry가 이 내용을 complete_ticket body로 사용한다.
+	sl.lastTextContent = text
 
 	// 텍스트가 너무 길면 앞부분만 콘솔에 출력 (전체는 로그 파일에 기록됨)
 	const maxPreviewLen = 200
@@ -986,6 +994,13 @@ func (sl *StreamLogger) handleTextBlock(block map[string]interface{}) {
 	} else {
 		logging.Info("[%s] 📝 응답 텍스트: %s", sl.ticketKey, text)
 	}
+}
+
+// LastTextContent 는 AI가 마지막으로 출력한 텍스트 블록의 내용을 반환한다.
+// run 모드에서 complete_ticket 미호출 시 복구 body로 활용된다.
+// 텍스트 응답이 없었으면 빈 문자열을 반환한다.
+func (sl *StreamLogger) LastTextContent() string {
+	return sl.lastTextContent
 }
 
 // handleToolUseBlock 은 도구 호출 블록을 처리한다.
@@ -1047,6 +1062,8 @@ func (sl *StreamLogger) logToolInput(toolName string, input map[string]interface
 
 // handleResultEvent 는 프로세스 완료(result) 이벤트를 처리한다.
 // 최종 결과, 비용, 토큰 사용량 등 통계를 수집한다.
+// result.subtype == "error" 인 경우에는 콘솔에 즉시 에러 로그를 출력한다.
+// (이 로그는 이후 MarkValidationError가 덮어쓰기 전에 기록되므로 원인 파악에 필수적이다)
 func (sl *StreamLogger) handleResultEvent(event map[string]interface{}) {
 	// 결과 상태 (success / error)
 	sl.stats.Result, _ = event["subtype"].(string)
@@ -1083,8 +1100,18 @@ func (sl *StreamLogger) handleResultEvent(event map[string]interface{}) {
 	}
 
 	// 에러 메시지 (result.subtype == "error" 인 경우)
+	// 즉시 콘솔에 출력해 두지 않으면 MarkValidationError가 덮어써서 요약 로그에서 원인이 사라진다.
 	if errMsg, ok := event["error"].(string); ok {
 		sl.stats.ErrorMessage = errMsg
+	}
+	if sl.stats.Result == "error" {
+		errDisplay := sl.stats.ErrorMessage
+		if errDisplay == "" {
+			errDisplay = "(에러 메시지 없음)"
+		}
+		// 이 로그는 ValidateCompletion/MarkValidationError 호출 전에 남겨지므로
+		// 로그 파일에서 Claude 측 오류를 항상 추적할 수 있다.
+		logging.Error("[%s] Claude 결과 오류: %s", sl.ticketKey, errDisplay)
 	}
 }
 
@@ -1278,6 +1305,15 @@ func (sl *StreamLogger) ValidateCompletion(mode string) error {
 
 	if sl.attemptedTools[requiredTool] > 0 || successCount == 1 {
 		return nil
+	}
+	// Claude result 이벤트에 오류가 있으면 (예: max_iterations 초과) 에러 메시지에 함께 포함한다.
+	// 그래야 운영자가 로그 요약만 보고도 AI 측 원인을 바로 파악할 수 있다.
+	if sl.stats.Result == "error" && sl.stats.ErrorMessage != "" {
+		return fmt.Errorf(
+			"필수 MCP 도구 '%s' 호출을 확인하지 못했습니다 (Claude 결과 오류: %s)",
+			requiredTool,
+			sl.stats.ErrorMessage,
+		)
 	}
 	return fmt.Errorf("필수 MCP 도구 '%s' 호출을 확인하지 못했습니다", requiredTool)
 }
